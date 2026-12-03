@@ -73,6 +73,7 @@ internal class LocalPortForwarder(
 
     private var acceptJob: Job? = null
     private val dataForwarders = mutableListOf<DataForwarder>()
+    @Volatile
     private var _isActive = true
 
     override val isActive: Boolean get() = _isActive
@@ -93,6 +94,23 @@ internal class LocalPortForwarder(
     }
 
     private suspend fun handleConnection(socket: Socket) {
+        // Nothing thrown here may escape: this runs in a child of the accept loop, inside the
+        // client's forwarding scope, and an uncaught exception there reaches the thread's default
+        // handler — on Android that kills the whole app because one local client connected after
+        // the SSH connection dropped ("Channel registry is disconnected").
+        try {
+            forward(socket)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            closeQuietly(socket)
+            throw e
+        } catch (e: Exception) {
+            logger.warn("Local forwarding to $remoteHost:$remotePort failed: ${e.message}")
+            closeQuietly(socket)
+        }
+        stopIfConnectionClosed()
+    }
+
+    private suspend fun forward(socket: Socket) {
         val remoteAddr = socket.remoteAddress.toJavaAddress() as? InetSocketAddress
         val originAddr = remoteAddr?.hostString ?: "127.0.0.1"
         val originPort = remoteAddr?.port ?: 0
@@ -108,7 +126,7 @@ internal class LocalPortForwarder(
 
         if (sshChannel == null) {
             logger.warn("Failed to open direct-tcpip channel for $remoteHost:$remotePort")
-            socket.close()
+            closeQuietly(socket)
             return
         }
 
@@ -118,6 +136,30 @@ internal class LocalPortForwarder(
         val forwarder = DataForwarder(scope, sshChannel, readChannel, writeChannel)
         synchronized(dataForwarders) { dataForwarders.add(forwarder) }
         forwarder.start()
+    }
+
+    /**
+     * A forwarder whose SSH connection is gone can only fail every client it accepts, and keeps
+     * the local port bound for nobody. Stop it, so [isActive] tells the owner to recreate it on
+     * the next connection. Launched outside the accept loop: [stop] joins that loop, and this is
+     * called from one of its children.
+     */
+    private fun stopIfConnectionClosed() {
+        if (!_isActive || !connection.isClosed) return
+        logger.info("SSH connection closed; stopping local forwarding on $boundHost:$boundPort")
+        scope.launch {
+            try {
+                stop()
+            } catch (e: Exception) {
+                logger.debug("Failed to stop local forwarding: ${e.message}")
+            }
+        }
+    }
+
+    private fun closeQuietly(socket: Socket) {
+        try {
+            socket.close()
+        } catch (_: Exception) {}
     }
 
     override suspend fun stop() {

@@ -72,6 +72,7 @@ internal class DynamicPortForwarder(
 
     private var acceptJob: Job? = null
     private val dataForwarders = mutableListOf<DataForwarder>()
+    @Volatile
     private var _isActive = true
 
     override val isActive: Boolean get() = _isActive
@@ -92,6 +93,21 @@ internal class DynamicPortForwarder(
     }
 
     private suspend fun handleConnection(socket: Socket) {
+        // Same rule as LocalPortForwarder: nothing may escape into the forwarding scope, or one
+        // SOCKS client arriving after the SSH connection dropped kills the process.
+        try {
+            forward(socket)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            closeQuietly(socket)
+            throw e
+        } catch (e: Exception) {
+            logger.warn("SOCKS5 forwarding failed: ${e.message}")
+            closeQuietly(socket)
+        }
+        stopIfConnectionClosed()
+    }
+
+    private suspend fun forward(socket: Socket) {
         val readChannel = socket.openReadChannel()
         val writeChannel = socket.openWriteChannel(autoFlush = false)
 
@@ -99,13 +115,13 @@ internal class DynamicPortForwarder(
             socks5Handler.handleHandshake(readChannel, writeChannel)
         } catch (e: Exception) {
             logger.debug("SOCKS5 handshake failed: ${e.message}")
-            socket.close()
+            closeQuietly(socket)
             return
         }
 
         if (request == null) {
             logger.debug("SOCKS5 handshake returned no connect request")
-            socket.close()
+            closeQuietly(socket)
             return
         }
 
@@ -124,13 +140,32 @@ internal class DynamicPortForwarder(
 
         if (sshChannel == null) {
             logger.warn("Failed to open direct-tcpip channel for ${request.host}:${request.port}")
-            socket.close()
+            closeQuietly(socket)
             return
         }
 
         val forwarder = DataForwarder(scope, sshChannel, readChannel, writeChannel)
         synchronized(dataForwarders) { dataForwarders.add(forwarder) }
         forwarder.start()
+    }
+
+    /** See LocalPortForwarder.stopIfConnectionClosed. */
+    private fun stopIfConnectionClosed() {
+        if (!_isActive || !connection.isClosed) return
+        logger.info("SSH connection closed; stopping SOCKS5 forwarding on $boundHost:$boundPort")
+        scope.launch {
+            try {
+                stop()
+            } catch (e: Exception) {
+                logger.debug("Failed to stop SOCKS5 forwarding: ${e.message}")
+            }
+        }
+    }
+
+    private fun closeQuietly(socket: Socket) {
+        try {
+            socket.close()
+        } catch (_: Exception) {}
     }
 
     override suspend fun stop() {

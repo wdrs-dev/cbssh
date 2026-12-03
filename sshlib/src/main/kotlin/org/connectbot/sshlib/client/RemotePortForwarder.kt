@@ -143,7 +143,15 @@ internal class RemotePortForwarder(
 
         val key = "$remoteBindAddress:$remoteBindPort"
         connection.unregisterRemoteForwarder(key)
-        connection.sendCancelTcpipForward(remoteBindAddress, remoteBindPort)
+        // On a dropped connection the cancel cannot be sent; that must not keep the local data
+        // forwarders below running, nor throw out of a teardown path.
+        try {
+            connection.sendCancelTcpipForward(remoteBindAddress, remoteBindPort)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.debug("Could not send cancel-tcpip-forward: ${e.message}")
+        }
 
         synchronized(dataForwarders) {
             dataForwarders.toList()

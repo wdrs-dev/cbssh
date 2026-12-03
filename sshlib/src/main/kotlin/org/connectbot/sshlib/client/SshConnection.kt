@@ -352,6 +352,7 @@ class SshConnection(
     internal val connectionScope = CoroutineScope(SupervisorJob() + coroutineDispatcher)
     private val writeMutex = Mutex()
     private val outboundPacketController = OutboundPacketController()
+    @Volatile
     private var transportClosing = false
 
     private val _disconnectedFlow = MutableSharedFlow<Throwable?>(extraBufferCapacity = 1)
@@ -381,7 +382,13 @@ class SshConnection(
 
     private var nextLocalChannelNumber = 0
     private val channelNumberLock = Mutex()
-    private val channelRegistry = SshChannelRegistry()
+    internal val channelRegistry = SshChannelRegistry()
+
+    /**
+     * True once the transport is closing or the packet loop has torn every channel down. Nothing
+     * can be opened on this connection any more; port forwarders use it to stop accepting.
+     */
+    internal val isClosed: Boolean get() = transportClosing || channelRegistry.isDisconnected
 
     private var agentProvider: AgentProvider? = null
     private var serverHostKeyBlob: ByteArray? = null
@@ -2205,13 +2212,22 @@ class SshConnection(
 
         val deferred = CompletableDeferred<ForwardingChannel?>()
         val lifecycle = SshChannelStateMachine(SshChannelState.OPENING)
-        channelRegistry.registerPendingForwarding(
-            localChannelNumber,
-            deferred,
-            maxPacketSize,
-            initialWindowSize,
-            lifecycle,
-        )
+        try {
+            channelRegistry.registerPendingForwarding(
+                localChannelNumber,
+                deferred,
+                maxPacketSize,
+                initialWindowSize,
+                lifecycle,
+            )
+        } catch (e: IllegalStateException) {
+            // The connection dropped while a forwarder was still accepting local clients. That is
+            // "could not open", not a bug: report it like a refused open instead of throwing out
+            // of a forwarder coroutine, where nothing catches it and the process dies.
+            if (!channelRegistry.isDisconnected) throw e
+            logger.debug("Not opening direct-tcpip channel to $host:$port: connection is closed")
+            return null
+        }
 
         val channelSpecificData = ChannelOpenDirectTcpip().apply {
             setHostToConnect(createByteString(host.toByteArray(Charsets.US_ASCII)))

@@ -19,15 +19,18 @@ package org.connectbot.sshlib
 
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import org.connectbot.sshlib.PingResult
+import org.connectbot.sshlib.PortForwarder
 import org.connectbot.sshlib.client.DynamicPortForwarder
 import org.connectbot.sshlib.client.LocalPortForwarder
 import org.connectbot.sshlib.client.RemotePortForwarder
@@ -39,6 +42,7 @@ import org.connectbot.sshlib.transport.Transport
 import org.connectbot.sshlib.transport.TransportFactory
 import org.slf4j.LoggerFactory
 import java.net.InetSocketAddress
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * High-level async SSH client API.
@@ -144,7 +148,20 @@ class SshClient private constructor(
     private var transport: Transport? = initialTransport
     private var connection: SshConnection? = initialConnection
     private var authenticated = initialAuthenticated
-    private val forwardingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Where port forwarders accept and pump data. The handler is the last line of defence: a
+     * forwarder coroutine failing must cost that one local client, never the process. Without it
+     * an exception there reaches the thread's default handler, which on Android kills the app.
+     */
+    private val forwardingScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e ->
+            logger.error("Uncaught exception in port forwarding", e)
+        },
+    )
+
+    /** Forwarders started by this client; stopped when the connection drops or is closed. */
+    private val activeForwarders: MutableSet<PortForwarder> = ConcurrentHashMap.newKeySet()
     private var disconnectForwardJob: Job? = null
 
     private val _disconnectedFlow = MutableSharedFlow<Throwable?>(extraBufferCapacity = 1)
@@ -191,6 +208,10 @@ class SshClient private constructor(
             connection = sshConnection
             disconnectForwardJob = forwardingScope.launch {
                 sshConnection.disconnectedFlow.collect { cause ->
+                    // Before telling the owner: when it hears about the drop, every forwarder
+                    // already reports isActive == false and none is still accepting clients
+                    // for a connection that can no longer open channels.
+                    stopAllForwarders()
                     _disconnectedFlow.tryEmit(cause)
                 }
             }
@@ -488,7 +509,7 @@ class SshClient private constructor(
         }
 
         return try {
-            LocalPortForwarder.create(forwardingScope, conn, bindAddress, remoteHost, remotePort)
+            track(LocalPortForwarder.create(forwardingScope, conn, bindAddress, remoteHost, remotePort))
         } catch (e: Exception) {
             logger.error("Failed to start local port forwarding", e)
             null
@@ -534,7 +555,7 @@ class SshClient private constructor(
         }
 
         return try {
-            RemotePortForwarder.create(forwardingScope, conn, remoteBindAddress, remoteBindPort, localHost, localPort)
+            track(RemotePortForwarder.create(forwardingScope, conn, remoteBindAddress, remoteBindPort, localHost, localPort))
         } catch (e: Exception) {
             logger.error("Failed to start remote port forwarding", e)
             null
@@ -562,7 +583,7 @@ class SshClient private constructor(
         }
 
         return try {
-            DynamicPortForwarder.create(forwardingScope, conn, bindAddress, authenticator)
+            track(DynamicPortForwarder.create(forwardingScope, conn, bindAddress, authenticator))
         } catch (e: Exception) {
             logger.error("Failed to start dynamic port forwarding", e)
             null
@@ -700,8 +721,12 @@ class SshClient private constructor(
     suspend fun disconnect() {
         logger.info("Disconnecting")
 
-        disconnectForwardJob?.cancel()
+        // Join, not just cancel: the collector may be halfway through stopAllForwarders, and the
+        // set is already empty by then — the call below would find nothing left to stop.
+        disconnectForwardJob?.cancelAndJoin()
         disconnectForwardJob = null
+
+        stopAllForwarders()
 
         connection?.close()
         connection = null
@@ -710,5 +735,27 @@ class SshClient private constructor(
         transport = null
 
         authenticated = false
+    }
+
+    private fun <T : PortForwarder> track(forwarder: T?): T? {
+        if (forwarder != null) {
+            activeForwarders.removeAll { !it.isActive }
+            activeForwarders.add(forwarder)
+        }
+        return forwarder
+    }
+
+    private suspend fun stopAllForwarders() {
+        val forwarders = activeForwarders.toList()
+        activeForwarders.clear()
+        forwarders.forEach { forwarder ->
+            try {
+                forwarder.stop()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.debug("Failed to stop port forwarder on ${forwarder.boundHost}:${forwarder.boundPort}: ${e.message}")
+            }
+        }
     }
 }

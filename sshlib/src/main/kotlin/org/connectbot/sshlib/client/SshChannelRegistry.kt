@@ -108,6 +108,13 @@ internal class SshChannelRegistry {
     private val localRecipientByRemoteRecipient = HashMap<Int, Int>()
     private var disconnected = false
 
+    /**
+     * True once [disconnectAll] ran: the transport is gone and no channel can be registered any
+     * more. Callers that open channels on behalf of a local peer (port forwarders) check this to
+     * tell "the connection dropped" from a programming error.
+     */
+    val isDisconnected: Boolean get() = synchronized(lock) { disconnected }
+
     fun registerPendingSession(
         localChannelNumber: Int,
         deferred: CompletableDeferred<SshMsgChannelOpenConfirmation?>,
